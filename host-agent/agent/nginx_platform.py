@@ -67,6 +67,7 @@ def qemu_location_blocks() -> str:
         }
 
         location /websockify {
+            access_log off;
             proxy_pass https://host.docker.internal:8443/websockify;
             proxy_ssl_verify off;
             proxy_http_version 1.1;
@@ -101,7 +102,25 @@ def render_http_platform() -> str:
 """
 
 
+def _assert_safe_nginx_token(value: str, *, field: str) -> str:
+    import re
+
+    hostname_re = re.compile(
+        r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+    )
+    if field == "domain":
+        if not value or not hostname_re.fullmatch(value):
+            raise ValueError(f"Invalid {field}")
+        return value
+    if not value.startswith("/") or any(ch in value for ch in ("\n", "\r", ";", "{", "}", " ", "'", '"')):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
 def render_https_platform(domain: str, cert_path: str, key_path: str) -> str:
+    domain = _assert_safe_nginx_token(domain, field="domain")
+    cert_path = _assert_safe_nginx_token(cert_path, field="cert_path")
+    key_path = _assert_safe_nginx_token(key_path, field="key_path")
     loc = qemu_location_blocks()
     return f"""    server {{
         listen 80;

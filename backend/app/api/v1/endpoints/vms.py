@@ -6,8 +6,8 @@ import uuid
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -772,8 +772,8 @@ async def get_vm_stats(
 
 
 class SnapshotCreateRequest(BaseModel):
-    name: str
-    description: str = ""
+    name: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    description: str = Field(default="", max_length=512)
 
 
 class VMFirewallPortRule(BaseModel):
@@ -860,7 +860,7 @@ async def update_vm_firewall_profile(
 
     payload: dict = {
         "vm_ip": vm_ip,
-        "bridge": body.bridge or vm.bridge or "br0",
+        "bridge": vm.bridge or "br0",
     }
     if body.inbound is not None:
         payload["inbound"] = body.inbound.model_dump()
@@ -1040,9 +1040,12 @@ async def revert_snapshot(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Revert a VM to a specific snapshot."""
+    import re as _re
     vm = await _get_vm_or_404(db, tenant_id, vm_id, current_user)
     if not vm.libvirt_domain_name:
         raise HTTPException(status_code=400, detail="VM has no domain name")
+    if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", snapshot_name):
+        raise HTTPException(status_code=400, detail="Invalid snapshot name")
 
     try:
         async with httpx.AsyncClient(verify=AGENT_SSL_VERIFY, timeout=60) as client:
@@ -1079,9 +1082,12 @@ async def delete_snapshot(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Delete a VM snapshot."""
+    import re as _re
     vm = await _get_vm_or_404(db, tenant_id, vm_id, current_user)
     if not vm.libvirt_domain_name:
         raise HTTPException(status_code=400, detail="VM has no domain name")
+    if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", snapshot_name):
+        raise HTTPException(status_code=400, detail="Invalid snapshot name")
 
     try:
         async with httpx.AsyncClient(verify=AGENT_SSL_VERIFY, timeout=30) as client:
@@ -2141,13 +2147,13 @@ from pydantic import Field as PydanticField
 
 
 class VMImportCreate(BaseModel):
-    name: str
-    vcpus: int = 1
-    ram_mb: int = 1024
-    disk_size_gb: int = 20
-    project_id: uuid.UUID | None = None
+    name: str = PydanticField(..., min_length=1, max_length=255)
+    vcpus: int = PydanticField(default=1, ge=1, le=128)
+    ram_mb: int = PydanticField(default=1024, ge=256, le=524288)
+    disk_size_gb: int = PydanticField(default=20, ge=1, le=10000)
+    project_id: uuid.UUID
+    ip_pool_id: uuid.UUID
     storage_pool_id: uuid.UUID | None = None
-    bridge: str = "virbr0"
 
 
 @router.post("/import", status_code=status.HTTP_201_CREATED)
@@ -2162,9 +2168,52 @@ async def import_vm(
     Returns the VM ID and upload URL for the disk file.
     """
     import random as rnd
+    import re
+
+    from app.services.network_service import assert_pool_usable_for_tenant, pick_ip_for_tenant_pool
+    from app.services.vm_service import (
+        _validate_user_project_access,
+        check_tenant_quota,
+        check_user_vm_limit,
+    )
+
+    project = (
+        await db.execute(
+            select(Project).where(
+                Project.id == body.project_id,
+                Project.tenant_id == tenant_id,
+                Project.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=400, detail="Project not found or does not belong to tenant")
+    try:
+        await _validate_user_project_access(db, tenant_id, current_user, body.project_id)
+        ok, msg = await check_tenant_quota(db, tenant_id, body.vcpus, body.ram_mb, body.disk_size_gb)
+        if not ok:
+            raise ValueError(f"Quota exceeded: {msg}")
+        ok_user, msg_user = await check_user_vm_limit(db, tenant_id, current_user.id)
+        if not ok_user:
+            raise ValueError(msg_user)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    ip_pool = (
+        await db.execute(
+            select(IPPool).where(IPPool.id == body.ip_pool_id, IPPool.is_active.is_(True))
+        )
+    ).scalar_one_or_none()
+    if not ip_pool:
+        raise HTTPException(status_code=400, detail="Network/IP pool not found or inactive")
+    try:
+        await assert_pool_usable_for_tenant(db, ip_pool, tenant_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     mac = "52:54:00:{:02x}:{:02x}:{:02x}".format(rnd.randint(0, 255), rnd.randint(0, 255), rnd.randint(0, 255))
-    domain_name = f"qi-{body.name[:20].lower().replace(' ', '-')}-{uuid.uuid4().hex[:6]}"
+    slug = re.sub(r"[^a-z0-9-]", "-", body.name.lower())[:20].strip("-") or "imported"
+    domain_name = f"qi-{slug}-{uuid.uuid4().hex[:6]}"
 
     # Resolve storage pool (shared/global or assigned to this tenant)
     from app.models.storage import StoragePool
@@ -2196,7 +2245,7 @@ async def import_vm(
         ram_mb=body.ram_mb,
         disk_size_gb=body.disk_size_gb,
         mac_address=mac,
-        bridge=body.bridge,
+        bridge=ip_pool.bridge,
         libvirt_domain_name=domain_name,
         status=VMStatus.STOPPED,
         storage_pool_id=storage_pool_id,
@@ -2206,6 +2255,39 @@ async def import_vm(
     db.add(vm)
     await db.flush()
     await db.refresh(vm)
+
+    try:
+        alloc = await pick_ip_for_tenant_pool(db, ip_pool, tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not alloc:
+        vm.status = VMStatus.ERROR
+        db.add(vm)
+        raise HTTPException(status_code=400, detail="No free IPs available in pool")
+    alloc.status = AllocationStatus.ALLOCATED
+    alloc.tenant_id = tenant_id
+    alloc.vm_id = vm.id
+    db.add(alloc)
+
+    ip_str = str(alloc.ip_address.ip) if hasattr(alloc.ip_address, "ip") else str(alloc.ip_address)
+    cidr_prefix = "/" + ip_pool.network.split("/")[1] if "/" in (ip_pool.network or "") else "/24"
+    dns_servers = [ip_pool.dns_primary]
+    if ip_pool.dns_secondary:
+        dns_servers.append(ip_pool.dns_secondary)
+    vm.cloud_init_network = {
+        "version": 2,
+        "ethernets": {
+            "nic0": {
+                "match": {"macaddress": mac},
+                "addresses": [ip_str + cidr_prefix],
+                "dhcp4": False,
+                "gateway4": ip_pool.gateway,
+                "nameservers": {"addresses": dns_servers},
+            }
+        },
+    }
+    db.add(vm)
+    await db.flush()
 
     # Prepare storage on host agent
     storage_path = None
@@ -2230,6 +2312,11 @@ async def import_vm(
     except Exception as e:
         vm.status = VMStatus.ERROR
         db.add(vm)
+        alloc.status = AllocationStatus.AVAILABLE if ip_pool.pool_type != PoolType.EXTERNAL else AllocationStatus.RESERVED
+        alloc.vm_id = None
+        if ip_pool.pool_type != PoolType.EXTERNAL:
+            alloc.tenant_id = ip_pool.tenant_id
+        db.add(alloc)
         raise HTTPException(status_code=502, detail=f"Failed to prepare import on host: {e}")
 
     await create_audit_log(
@@ -2255,6 +2342,7 @@ async def import_vm(
 async def upload_import_disk(
     tenant_id: uuid.UUID,
     vm_id: uuid.UUID,
+    request: Request,
     current_user: Annotated[User, Depends(RequireTenantRole(UserRole.USER))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
@@ -2262,17 +2350,33 @@ async def upload_import_disk(
     Upload a qcow2 disk file for import (streamed through to Host Agent).
     After upload, call /import/finalize to register the VM in libvirt.
     """
-    from fastapi import Request
     vm = await _get_vm_or_404(db, tenant_id, vm_id, current_user)
 
     if vm.status != VMStatus.CREATING:
         raise HTTPException(status_code=409, detail="VM is not in import state")
 
-    # For now return the info about how to upload
-    return {
-        "message": "Upload the qcow2 file via PUT to the host agent directly, or use the finalize endpoint after placing the disk.",
-        "vm_id": str(vm.id),
-    }
+    try:
+        async with httpx.AsyncClient(verify=AGENT_SSL_VERIFY, timeout=7200) as client:
+            resp = await client.put(
+                f"{settings.HOST_AGENT_URL}/api/v1/vms/import/{vm.id}/disk",
+                content=request.stream(),
+                headers={
+                    "Authorization": f"Bearer {settings.HOST_AGENT_TOKEN}",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            if resp.status_code >= 400:
+                detail = resp.text
+                try:
+                    detail = resp.json().get("detail", detail)
+                except Exception:
+                    pass
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+            return resp.json()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Disk upload failed: {e}") from e
 
 
 @router.post("/{vm_id}/import/finalize")

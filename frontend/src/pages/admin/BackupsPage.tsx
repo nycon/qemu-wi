@@ -237,7 +237,7 @@ export function BackupsPage() {
     try {
       await systemApi.deleteVmBackupAdmin(b.id);
       toast.success('VM backup deleted');
-      await Promise.all([loadVmBackups(backendFilter), loadVmSummary()]);
+      await loadVmBackups(backendFilter);
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
       toast.error(typeof msg === 'string' ? msg : 'Delete failed');

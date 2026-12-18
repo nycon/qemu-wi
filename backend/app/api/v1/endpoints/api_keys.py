@@ -19,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_api_key_tenant_scope, get_current_user, is_unscoped_superadmin
 from app.core.security import hash_password, verify_password
 from app.models.api_key import APIKey
 from app.models.user import TenantUser, User
@@ -44,16 +44,17 @@ async def list_api_keys(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """List all API keys for the current user."""
-    result = await db.execute(
-        select(APIKey).where(
-            APIKey.user_id == current_user.id,
-        ).order_by(APIKey.created_at.desc())
-    )
+    query = select(APIKey).where(APIKey.user_id == current_user.id)
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        query = query.where(APIKey.tenant_id == scoped)
+    result = await db.execute(query.order_by(APIKey.created_at.desc()))
     keys = list(result.scalars().all())
 
-    total = await db.execute(
-        select(func.count(APIKey.id)).where(APIKey.user_id == current_user.id)
-    )
+    count_query = select(func.count(APIKey.id)).where(APIKey.user_id == current_user.id)
+    if scoped is not None:
+        count_query = count_query.where(APIKey.tenant_id == scoped)
+    total = await db.execute(count_query)
 
     return APIKeyListResponse(items=keys, total=total.scalar() or 0)
 
@@ -85,14 +86,23 @@ async def create_api_key(
 
     # Tenant scope: non-superadmin keys MUST be scoped; superadmin may create global keys.
     tenant_id = body.tenant_id
-    if tenant_id is None and not current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        if tenant_id is None:
+            tenant_id = scoped
+        elif tenant_id != scoped:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="API key is scoped to a different tenant",
+            )
+    if tenant_id is None and not is_unscoped_superadmin(current_user):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="tenant_id is required for API keys (non-superadmin)",
         )
 
     if tenant_id is not None:
-        if current_user.is_superadmin:
+        if is_unscoped_superadmin(current_user):
             pass
         else:
             membership = next(

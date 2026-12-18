@@ -42,6 +42,71 @@ def sanitize_cloud_init_userdata(userdata: dict | None) -> dict | None:
     return data
 
 
+_SEAL_PREFIX = "qienc:"
+
+
+def seal_cloud_init_secrets(userdata: dict | None) -> dict | None:
+    """Encrypt guest password material before persisting userdata to the DB."""
+    if not isinstance(userdata, dict):
+        return userdata
+
+    from app.core.field_crypto import encrypt_json
+
+    data: dict[str, Any] = copy.deepcopy(userdata)
+    users = data.get("users")
+    if isinstance(users, list):
+        for entry in users:
+            if not isinstance(entry, dict):
+                continue
+            for key in _PASSWORD_USER_KEYS:
+                value = entry.get(key)
+                if isinstance(value, str) and value and not value.startswith(_SEAL_PREFIX):
+                    entry[key] = _SEAL_PREFIX + encrypt_json(value)
+
+    chpasswd = data.get("chpasswd")
+    if isinstance(chpasswd, dict):
+        listing = chpasswd.get("list")
+        if isinstance(listing, list):
+            sealed: list[Any] = []
+            for item in listing:
+                if isinstance(item, str) and item and not item.startswith(_SEAL_PREFIX):
+                    sealed.append(_SEAL_PREFIX + encrypt_json(item))
+                else:
+                    sealed.append(item)
+            chpasswd["list"] = sealed
+    return data
+
+
+def unseal_cloud_init_secrets(userdata: dict | None) -> dict | None:
+    """Decrypt guest password material for host-agent seed generation."""
+    if not isinstance(userdata, dict):
+        return userdata
+
+    from app.core.field_crypto import decrypt_json
+
+    data: dict[str, Any] = copy.deepcopy(userdata)
+
+    def _unseal(value: Any) -> Any:
+        if isinstance(value, str) and value.startswith(_SEAL_PREFIX):
+            decoded = decrypt_json(value[len(_SEAL_PREFIX) :])
+            return decoded if isinstance(decoded, str) else value
+        return value
+
+    users = data.get("users")
+    if isinstance(users, list):
+        for entry in users:
+            if not isinstance(entry, dict):
+                continue
+            for key in _PASSWORD_USER_KEYS:
+                if key in entry:
+                    entry[key] = _unseal(entry[key])
+
+    chpasswd = data.get("chpasswd")
+    if isinstance(chpasswd, dict) and isinstance(chpasswd.get("list"), list):
+        chpasswd["list"] = [_unseal(item) for item in chpasswd["list"]]
+    return data
+
+
 def cloud_init_userdata_needs_sanitize(userdata: dict | None) -> bool:
     """True if userdata still contains plaintext / hashed guest passwords."""
     if not isinstance(userdata, dict):

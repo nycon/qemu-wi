@@ -700,6 +700,10 @@ async def create_vm(
                 }
             )
 
+    from app.services.cloud_init_sanitize import seal_cloud_init_secrets
+
+    cloud_init_userdata = seal_cloud_init_secrets(cloud_init_userdata) or cloud_init_userdata
+
     # Create VM record
     vm = VirtualMachine(
         project_id=body.project_id,
@@ -766,6 +770,25 @@ async def clone_vm(
     ok_user, msg_user = await check_user_vm_limit(db, tenant_id, user.id)
     if not ok_user:
         raise ValueError(msg_user)
+
+    project = (
+        await db.execute(
+            select(Project).where(
+                Project.id == body.project_id,
+                Project.tenant_id == tenant_id,
+                Project.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not project:
+        raise ValueError("Project not found or does not belong to tenant")
+    await _validate_user_project_access(db, tenant_id, user, body.project_id)
+
+    ok, msg = await check_tenant_quota(
+        db, tenant_id, source_vm.vcpus, source_vm.ram_mb, source_vm.disk_size_gb
+    )
+    if not ok:
+        raise ValueError(f"Quota exceeded: {msg}")
 
     # Determine IP pool (from request or from source VM's allocation)
     pool_id = body.ip_pool_id
@@ -867,6 +890,10 @@ async def clone_vm(
 
     domain_name = f"vm-{uuid.uuid4().hex[:12]}"
     vm_bridge = pool.bridge
+
+    from app.services.cloud_init_sanitize import seal_cloud_init_secrets
+
+    cloud_init_userdata = seal_cloud_init_secrets(cloud_init_userdata) or cloud_init_userdata
 
     # Create cloned VM record
     vm = VirtualMachine(

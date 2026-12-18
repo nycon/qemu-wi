@@ -10,7 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_superadmin
+from app.core.dependencies import get_api_key_tenant_scope, get_current_user, is_unscoped_superadmin, require_superadmin
 from app.models.user import User
 from app.models.vm_template import VMTemplate
 from app.schemas.vm_template import VMTemplateCreate, VMTemplateResponse, VMTemplateUpdate
@@ -34,7 +34,12 @@ async def list_templates(
         conditions.append(VMTemplate.tenant_id.in_(tenant_ids))
 
     # Superadmins see everything
-    if current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        tenant_ids = [scoped]
+        conditions = [VMTemplate.is_global.is_(True), VMTemplate.tenant_id.in_(tenant_ids)]
+
+    if is_unscoped_superadmin(current_user):
         result = await db.execute(
             select(VMTemplate)
             .where(VMTemplate.is_active.is_(True))
@@ -60,7 +65,12 @@ async def get_template(
     template = await db.get(VMTemplate, template_id)
     if not template or not template.is_active:
         raise HTTPException(status_code=404, detail="Template not found")
-    if current_user.is_superadmin or template.is_global:
+    scoped = get_api_key_tenant_scope(current_user)
+    if is_unscoped_superadmin(current_user) or template.is_global:
+        return template
+    if scoped is not None:
+        if template.tenant_id != scoped:
+            raise HTTPException(status_code=404, detail="Template not found")
         return template
     tenant_ids = [
         tu.tenant_id
@@ -80,13 +90,14 @@ async def create_template(
 ):
     """Create a new VM template."""
     # Only superadmins can create global templates
-    if body.is_global and not current_user.is_superadmin:
+    if body.is_global and not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only superadmins can create global templates")
 
     # Determine tenant_id
     tenant_id = None
     if not body.is_global:
-        tenant_ids = [tu.tenant_id for tu in (current_user.tenant_memberships or [])]
+        scoped = get_api_key_tenant_scope(current_user)
+        tenant_ids = [scoped] if scoped is not None else [tu.tenant_id for tu in (current_user.tenant_memberships or [])]
         if not tenant_ids:
             raise HTTPException(status_code=400, detail="No tenant assigned")
         tenant_id = tenant_ids[0]
@@ -142,10 +153,13 @@ async def update_template(
         raise HTTPException(status_code=404, detail="Template not found")
 
     # Check ownership
-    if not current_user.is_superadmin and template.created_by != current_user.id:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None and template.tenant_id not in (None, scoped) and not template.is_global:
+        raise HTTPException(status_code=404, detail="Template not found")
+    if not is_unscoped_superadmin(current_user) and template.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    if body.is_global is not None and body.is_global and not current_user.is_superadmin:
+    if body.is_global is not None and body.is_global and not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only superadmins can create global templates")
 
     update_data = body.model_dump(exclude_unset=True)
@@ -179,7 +193,10 @@ async def delete_template(
     if not template:
         raise HTTPException(status_code=404, detail="Template not found")
 
-    if not current_user.is_superadmin and template.created_by != current_user.id:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None and template.tenant_id not in (None, scoped) and not template.is_global:
+        raise HTTPException(status_code=404, detail="Template not found")
+    if not is_unscoped_superadmin(current_user) and template.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
     name = template.name

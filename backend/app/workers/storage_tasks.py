@@ -7,7 +7,6 @@ import hashlib
 import lzma
 import os
 import tarfile
-import urllib.request
 import uuid
 from pathlib import Path
 
@@ -31,42 +30,48 @@ def _get_sync_session():
 def _download_with_progress(url: str, dest_path: str, session, image_id: str):
     """Download a file with progress tracking via DB updates."""
     from app.models.storage import CloudImage
+    from app.core.url_safety import assert_public_https_url
+    import httpx
 
-    req = urllib.request.Request(url, headers={"User-Agent": "QEMU-Interface/1.0"})
-    response = urllib.request.urlopen(req, timeout=600)
-
-    total_size = int(response.headers.get("Content-Length", 0))
+    current = assert_public_https_url(url, field="download_url")
     downloaded = 0
     last_progress = -1
     chunk_size = 1024 * 1024  # 1 MB chunks
+    total_size = 0
 
-    with open(dest_path, "wb") as f:
-        while True:
-            chunk = response.read(chunk_size)
-            if not chunk:
-                break
-            f.write(chunk)
-            downloaded += len(chunk)
-
-            # Calculate progress
-            if total_size > 0:
-                progress = min(95, int((downloaded / total_size) * 95))
-            else:
-                # Unknown size: show incremental progress based on MB downloaded
-                progress = min(90, downloaded // (10 * 1024 * 1024))
-
-            # Update DB every 5% change
-            if progress != last_progress and (progress - last_progress >= 5 or progress >= 95):
-                try:
-                    image = session.get(CloudImage, uuid.UUID(image_id))
-                    if image:
-                        image.download_progress = progress
-                    session.commit()
-                    last_progress = progress
-                except Exception:
-                    session.rollback()
-
-    return downloaded
+    with httpx.Client(follow_redirects=False, timeout=600.0, headers={"User-Agent": "QEMU-Interface/1.0"}) as client:
+        for _ in range(5):
+            current = assert_public_https_url(current, field="download_url")
+            with client.stream("GET", current) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise ValueError("Redirect without Location")
+                    current = str(httpx.URL(current).join(location))
+                    continue
+                response.raise_for_status()
+                total_size = int(response.headers.get("Content-Length", 0) or 0)
+                with open(dest_path, "wb") as f:
+                    for chunk in response.iter_bytes(chunk_size):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total_size > 0:
+                            progress = min(95, int((downloaded / total_size) * 95))
+                        else:
+                            progress = min(90, downloaded // (10 * 1024 * 1024))
+                        if progress != last_progress and (progress - last_progress >= 5 or progress >= 95):
+                            try:
+                                image = session.get(CloudImage, uuid.UUID(image_id))
+                                if image:
+                                    image.download_progress = progress
+                                session.commit()
+                                last_progress = progress
+                            except Exception:
+                                session.rollback()
+                return downloaded
+        raise ValueError("Too many redirects while downloading image")
 
 
 @celery_app.task(bind=True, name="app.workers.storage_tasks.download_cloud_image", max_retries=2)
@@ -104,7 +109,8 @@ def download_cloud_image(self, image_id: str):
         os.makedirs(storage_path, exist_ok=True)
 
         url = image.download_url
-        filename = url.split("/")[-1].split("?")[0] or f"image-{image_id[:8]}"
+        filename = os.path.basename(url.split("/")[-1].split("?")[0]) or f"image-{image_id[:8]}"
+        filename = filename.replace("..", "")
         download_path = os.path.join(storage_path, f"download-{image_id[:8]}-{filename}")
 
         # Download file with progress tracking

@@ -21,6 +21,7 @@ from app.core.auth_cookies import (
 )
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
+from app.core.field_crypto import decrypt_secret, encrypt_secret
 from app.core.security import (
     create_2fa_temp_token,
     create_access_token,
@@ -53,6 +54,12 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 AUTH_LOG_FILE = "/app/logs/backend-auth.log"
 
 
+def settings_access_ttl() -> int:
+    from app.core.config import settings
+
+    return max(settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60, 60)
+
+
 def _log_auth_failure(ip: str, username: str):
     """Write failed login to file for fail2ban monitoring."""
     from datetime import datetime, timezone
@@ -66,9 +73,15 @@ def _log_auth_failure(ip: str, username: str):
         pass
 
 
-def _issue_tokens(user: User) -> TokenResponse:
+async def _issue_tokens(user: User) -> TokenResponse:
     """Issue access + refresh tokens for a fully authenticated user."""
-    extra_claims = {"email": user.email, "is_superadmin": user.is_superadmin}
+    from app.core.redis_client import get_user_session_epoch
+
+    extra_claims = {
+        "email": user.email,
+        "is_superadmin": user.is_superadmin,
+        "epoch": await get_user_session_epoch(str(user.id)),
+    }
     access_token = create_access_token(str(user.id), extra_claims=extra_claims)
     refresh_token = create_refresh_token(str(user.id))
     return TokenResponse(
@@ -107,6 +120,19 @@ async def login(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Authenticate user and return JWT tokens (or request 2FA code)."""
+    client_ip = request.client.host if request.client else "unknown"
+    from app.core.redis_client import incr_rate_limit
+
+    if not await incr_rate_limit(
+        f"auth:login:{client_ip}:{body.username}",
+        limit=8,
+        window_seconds=15 * 60,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts, try again later",
+        )
+
     result = await db.execute(
         select(User).where(User.username == body.username)
     )
@@ -135,10 +161,11 @@ async def login(
         )
 
     # --- 2FA check ---
-    if user.totp_enabled and user.totp_secret:
+    totp_secret = decrypt_secret(user.totp_secret)
+    if user.totp_enabled and totp_secret:
         # If TOTP code is provided in the login request, verify it immediately
         if body.totp_code:
-            totp = pyotp.TOTP(user.totp_secret)
+            totp = pyotp.TOTP(totp_secret)
             if not totp.verify(body.totp_code, valid_window=1):
                 await create_audit_log(
                     db,
@@ -150,6 +177,7 @@ async def login(
                     description="Invalid 2FA code during login",
                     status="failure",
                 )
+                _log_auth_failure(request.client.host if request.client else "unknown", body.username)
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Invalid 2FA code",
@@ -194,7 +222,7 @@ async def login(
     except Exception:
         pass  # Never block login on notification failure
 
-    return _attach_auth_cookies(response, request, _issue_tokens(user))
+    return _attach_auth_cookies(response, request, await _issue_tokens(user))
 
 
 @router.post("/verify-2fa", response_model=TokenResponse)
@@ -205,6 +233,19 @@ async def verify_2fa_login(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Complete 2FA login: validate temp token + TOTP code → issue tokens."""
+    client_ip = request.client.host if request.client else "unknown"
+    from app.core.redis_client import incr_rate_limit
+
+    if not await incr_rate_limit(
+        f"auth:2fa:{client_ip}",
+        limit=10,
+        window_seconds=5 * 60,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many 2FA attempts, try again later",
+        )
+
     try:
         payload = decode_token(body.temp_token)
     except ValueError:
@@ -233,13 +274,14 @@ async def verify_2fa_login(
     result = await db.execute(select(User).where(User.id == uuid.UUID(user_id)))
     user = result.scalar_one_or_none()
 
-    if not user or not user.is_active or not user.totp_enabled or not user.totp_secret:
+    totp_secret = decrypt_secret(user.totp_secret) if user else None
+    if not user or not user.is_active or not user.totp_enabled or not totp_secret:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or 2FA not active",
         )
 
-    totp = pyotp.TOTP(user.totp_secret)
+    totp = pyotp.TOTP(totp_secret)
     if not totp.verify(body.totp_code, valid_window=1):
         await create_audit_log(
             db,
@@ -251,6 +293,13 @@ async def verify_2fa_login(
             description="Invalid 2FA code during login",
             status="failure",
         )
+        _log_auth_failure(client_ip, user.username)
+        fail_key = f"auth:2fa-fail:{jti or user.id}"
+        from app.core.redis_client import incr_rate_limit as _incr
+
+        still_ok = await _incr(fail_key, limit=5, window_seconds=5 * 60)
+        if not still_ok and jti:
+            await _consume_token_jti(payload, ttl_seconds=5 * 60)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid 2FA code",
@@ -269,7 +318,7 @@ async def verify_2fa_login(
         description="Successful login (2FA)",
     )
 
-    return _attach_auth_cookies(response, request, _issue_tokens(user))
+    return _attach_auth_cookies(response, request, await _issue_tokens(user))
 
 
 # ── 2FA Setup / Management ──────────────────────────────────────
@@ -308,7 +357,7 @@ async def setup_2fa(
     qr_base64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
     # Store secret temporarily (not yet enabled!)
-    current_user.totp_secret = secret
+    current_user.totp_secret = encrypt_secret(secret)
     db.add(current_user)
 
     return TwoFactorSetupResponse(
@@ -331,13 +380,14 @@ async def enable_2fa(
             detail="2FA is already enabled",
         )
 
-    if not current_user.totp_secret:
+    totp_secret = decrypt_secret(current_user.totp_secret)
+    if not totp_secret:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please call /2fa/setup first",
         )
 
-    totp = pyotp.TOTP(current_user.totp_secret)
+    totp = pyotp.TOTP(totp_secret)
     if not totp.verify(body.totp_code, valid_window=1):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -389,13 +439,14 @@ async def disable_2fa(
             detail="Password is incorrect",
         )
 
-    if not current_user.totp_secret:
+    totp_secret = decrypt_secret(current_user.totp_secret)
+    if not totp_secret:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="2FA secret missing",
         )
 
-    totp = pyotp.TOTP(current_user.totp_secret)
+    totp = pyotp.TOTP(totp_secret)
     if not totp.verify(body.totp_code, valid_window=1):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -517,8 +568,15 @@ async def refresh_token(
     # Check if this refresh token has been revoked
     jti = payload.get("jti")
     if jti:
-        from app.core.redis_client import is_token_blacklisted
+        from app.core.redis_client import get_refresh_grace, is_token_blacklisted
         if await is_token_blacklisted(jti):
+            grace = await get_refresh_grace(jti)
+            if grace and grace.get("access_token") and grace.get("refresh_token"):
+                tokens = TokenResponse(
+                    access_token=grace["access_token"],
+                    refresh_token=grace["refresh_token"],
+                )
+                return _attach_auth_cookies(response, request, tokens)
             clear_auth_cookies(response)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -542,15 +600,15 @@ async def refresh_token(
         ttl = settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS * 86400
         await _consume_token_jti(payload, ttl_seconds=ttl)
 
-    extra_claims = {"email": user.email, "is_superadmin": user.is_superadmin}
-    access_token = create_access_token(str(user.id), extra_claims=extra_claims)
-    new_refresh_token = create_refresh_token(str(user.id))
+    issued = await _issue_tokens(user)
+    if jti:
+        from app.core.redis_client import store_refresh_grace
 
-    tokens = TokenResponse(
-        access_token=access_token,
-        refresh_token=new_refresh_token,
-    )
-    return _attach_auth_cookies(response, request, tokens)
+        await store_refresh_grace(
+            jti,
+            {"access_token": issued.access_token, "refresh_token": issued.refresh_token},
+        )
+    return _attach_auth_cookies(response, request, issued)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -561,7 +619,20 @@ async def logout(
 ):
     """Logout: revoke the refresh token and clear httpOnly cookies."""
     raw_refresh = body.refresh_token or get_refresh_token_from_request(request)
+    from app.core.auth_cookies import get_access_token_from_request
+
+    raw_access = get_access_token_from_request(request)
     clear_auth_cookies(response)
+    if raw_access:
+        try:
+            access_payload = decode_token(raw_access)
+            if access_payload.get("type") == "access" and access_payload.get("jti"):
+                await _consume_token_jti(
+                    access_payload,
+                    ttl_seconds=settings_access_ttl(),
+                )
+        except Exception:
+            pass
     if not raw_refresh:
         return
 
@@ -591,6 +662,9 @@ async def change_password(
 
     current_user.hashed_password = hash_password(body.new_password)
     db.add(current_user)
+    from app.core.redis_client import bump_user_session_epoch
+
+    await bump_user_session_epoch(str(current_user.id))
 
     await create_audit_log(
         db,

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_http import AGENT_SSL_VERIFY
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_api_key_tenant_scope, get_current_user, is_unscoped_superadmin
 from app.models.reverse_proxy import ReverseProxyRule, SSLMode
 from app.models.user import User
 from app.schemas.reverse_proxy import (
@@ -80,9 +80,16 @@ async def list_proxy_rules(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """List all reverse proxy rules (superadmin sees all, users see own tenant)."""
-    if current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if is_unscoped_superadmin(current_user):
         result = await db.execute(
             select(ReverseProxyRule).order_by(ReverseProxyRule.domain)
+        )
+    elif scoped is not None:
+        result = await db.execute(
+            select(ReverseProxyRule)
+            .where(ReverseProxyRule.tenant_id == scoped)
+            .order_by(ReverseProxyRule.domain)
         )
     else:
         from app.models.user import TenantUser
@@ -109,7 +116,7 @@ async def create_proxy_rule(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Create a new reverse proxy rule."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage proxy rules")
 
     # Check domain uniqueness
@@ -184,7 +191,7 @@ async def update_proxy_rule(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Update a reverse proxy rule."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage proxy rules")
 
     rule = (await db.execute(
@@ -227,7 +234,7 @@ async def delete_proxy_rule(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Delete a reverse proxy rule."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage proxy rules")
 
     rule = (await db.execute(
@@ -266,7 +273,7 @@ async def request_ssl(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Request an SSL certificate for a proxy rule via Let's Encrypt."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage proxy rules")
 
     rule = (await db.execute(

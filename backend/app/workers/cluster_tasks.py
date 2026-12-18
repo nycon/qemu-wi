@@ -26,10 +26,12 @@ def _get_sync_session():
 def _sync_node_sync(session: Session, node: ClusterNode) -> None:
     """Synchronously fetch data from a remote node and update cached fields."""
     headers = {"X-API-Key": node.api_key}
-    base = node.url.rstrip("/")
 
     try:
-        with httpx.Client(headers=headers, verify=False, timeout=15.0) as client:
+        from app.core.url_safety import assert_outbound_https_url
+
+        base = assert_outbound_https_url(node.url.rstrip("/"), field="url", allow_private=True)
+        with httpx.Client(headers=headers, verify=True, timeout=15.0) as client:
             debug_resp = client.get(f"{base}/api/v1/system/debug")
             debug_resp.raise_for_status()
             debug_data = debug_resp.json()

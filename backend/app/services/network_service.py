@@ -434,6 +434,19 @@ async def create_libvirt_and_pool(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid network CIDR notation")
 
+    docker_net = ipaddress.ip_network("172.16.0.0/12")
+    if pool_type in (PoolType.NAT, PoolType.INTERNAL) and net.overlaps(docker_net):
+        raise HTTPException(
+            status_code=400,
+            detail="Tenant networks must not overlap Docker 172.16.0.0/12",
+        )
+    try:
+        gw = ipaddress.ip_address(gateway)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid gateway address")
+    if gw not in net:
+        raise HTTPException(status_code=400, detail="Gateway must be inside the network CIDR")
+
     libvirt_network_name = None
     resolved_bridge = bridge or "br0"
 

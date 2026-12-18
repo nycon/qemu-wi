@@ -27,6 +27,28 @@ def encrypt_json(payload: Any) -> str:
     return _fernet().encrypt(raw).decode("ascii")
 
 
+_SECRET_PREFIX = "qienc:"
+
+
+def encrypt_secret(value: str) -> str:
+    """Encrypt a short secret (e.g. TOTP) for storage."""
+    if not value:
+        return value
+    if value.startswith(_SECRET_PREFIX):
+        return value
+    return _SECRET_PREFIX + encrypt_json(value)
+
+
+def decrypt_secret(value: str | None) -> str | None:
+    """Decrypt a stored secret; plaintext legacy values pass through."""
+    if not value:
+        return None
+    if not value.startswith(_SECRET_PREFIX):
+        return value
+    decoded = decrypt_json(value[len(_SECRET_PREFIX) :])
+    return decoded if isinstance(decoded, str) else None
+
+
 def decrypt_json(token: str | None) -> Any:
     if not token:
         return None

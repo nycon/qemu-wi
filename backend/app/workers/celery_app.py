@@ -6,6 +6,9 @@ from celery import Celery
 from celery.schedules import crontab
 
 from app.core.config import settings
+from app.core.secret_guard import assert_production_secrets
+
+assert_production_secrets()
 
 celery_app = Celery(
     "qemu_interface",

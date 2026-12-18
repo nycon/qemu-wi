@@ -16,6 +16,7 @@ from pathlib import Path
 import yaml
 
 from agent.config import agent_settings
+from services.path_security import assert_safe_id, resolve_under_root
 
 
 class CloudInitService:
@@ -44,7 +45,8 @@ class CloudInitService:
         Returns:
             Path to the created seed image
         """
-        seed_dir = self.base_path / vm_id
+        assert_safe_id(vm_id, field="vm_id")
+        seed_dir = resolve_under_root(self.base_path / vm_id, self.base_path, field="seed_dir")
         seed_dir.mkdir(parents=True, exist_ok=True)
 
         # Write user-data
@@ -158,6 +160,7 @@ class CloudInitService:
 
     def cleanup_seed(self, vm_id: str) -> None:
         """Remove cloud-init seed files for a VM."""
-        seed_dir = self.base_path / vm_id
+        assert_safe_id(vm_id, field="vm_id")
+        seed_dir = resolve_under_root(self.base_path / vm_id, self.base_path, field="seed_dir")
         if seed_dir.exists():
             shutil.rmtree(seed_dir, ignore_errors=True)

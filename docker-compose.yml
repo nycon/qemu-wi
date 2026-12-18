@@ -92,6 +92,7 @@ services:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-jwt-secret}
       HOST_AGENT_URL: https://host.docker.internal:8443
       HOST_AGENT_TOKEN: ${HOST_AGENT_TOKEN:-change-me-agent-token}
+      DEBUG: "false"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

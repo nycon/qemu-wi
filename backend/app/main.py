@@ -127,7 +127,11 @@ async def _auto_migrate():
                 if "totp_secret" not in user_cols:
                     print("[Auto-Migration] users: adding totp_secret column...")
                     await conn.execute(text(
-                        "ALTER TABLE users ADD COLUMN totp_secret VARCHAR(64)"
+                        "ALTER TABLE users ADD COLUMN totp_secret TEXT"
+                    ))
+                else:
+                    await conn.execute(text(
+                        "ALTER TABLE users ALTER COLUMN totp_secret TYPE TEXT"
                     ))
                 if "totp_enabled" not in user_cols:
                     print("[Auto-Migration] users: adding totp_enabled column...")
@@ -399,6 +403,9 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown events."""
     # Startup
     print(f"{settings.APP_NAME} v{settings.APP_VERSION} starting...")
+    from app.core.secret_guard import assert_production_secrets
+
+    assert_production_secrets()
     await _auto_migrate()
     yield
     # Shutdown

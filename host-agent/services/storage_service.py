@@ -253,7 +253,8 @@ class StorageService:
 
     def delete_vm_storage(self, vm_id: str) -> None:
         """Delete all storage for a VM."""
-        vm_storage_dir = self.storage_path / vm_id
+        assert_safe_id(vm_id, field="vm_id")
+        vm_storage_dir = resolve_under_allowlist(self.storage_path / vm_id, field="vm_storage_dir")
         if vm_storage_dir.exists():
             shutil.rmtree(vm_storage_dir, ignore_errors=True)
 

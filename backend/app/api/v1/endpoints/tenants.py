@@ -16,6 +16,7 @@ from app.core.dependencies import (
     enforce_api_key_tenant_scope,
     get_api_key_tenant_scope,
     get_current_user,
+    is_unscoped_superadmin,
     require_superadmin,
 )
 from app.models.network import AllocationStatus, IPAllocation, IPPool, PoolType
@@ -91,7 +92,7 @@ async def list_tenants(
     scoped = get_api_key_tenant_scope(current_user)
     if scoped is not None:
         query = query.where(Tenant.id == scoped)
-    elif not current_user.is_superadmin:
+    elif not is_unscoped_superadmin(current_user):
         tenant_ids = [m.tenant_id for m in current_user.tenant_memberships if m.is_active]
         query = query.where(Tenant.id.in_(tenant_ids))
 
@@ -193,6 +194,9 @@ async def get_tenant(
         raise HTTPException(status_code=404, detail="Tenant not found")
 
     enforce_api_key_tenant_scope(current_user, tenant_id)
+
+    if not tenant.is_active and not current_user.is_superadmin:
+        raise HTTPException(status_code=404, detail="Tenant not found")
 
     # Check access
     if not current_user.is_superadmin:

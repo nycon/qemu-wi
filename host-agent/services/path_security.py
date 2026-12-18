@@ -52,6 +52,54 @@ def assert_safe_name(value: str, *, field: str = "name") -> str:
     return value
 
 
+_SAFE_BRIDGE_RE = re.compile(r"^(?:network:)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+_SAFE_DEV_RE = re.compile(r"^[a-z]{2,3}[a-z0-9]{0,8}$")
+_SAFE_FORMAT_RE = re.compile(r"^(qcow2|raw)$")
+_SAFE_BUS_RE = re.compile(r"^(virtio|sata|scsi|ide|usb)$")
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+)
+
+
+def assert_safe_bridge(value: str, *, field: str = "bridge") -> str:
+    if not value or not _SAFE_BRIDGE_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def assert_safe_mac(value: str, *, field: str = "mac_address") -> str:
+    if not value or not _SAFE_MAC_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def assert_disk_format(value: str, *, field: str = "disk_format") -> str:
+    if not value or not _SAFE_FORMAT_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def assert_target_dev(value: str, *, field: str = "target_dev") -> str:
+    if not value or not _SAFE_DEV_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def assert_disk_bus(value: str, *, field: str = "bus") -> str:
+    if not value or not _SAFE_BUS_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
+def assert_hostname(value: str, *, field: str = "domain") -> str:
+    if not value or not _HOSTNAME_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field}")
+    if any(ch in value for ch in ("/", "\\", " ", ";", "{", "}", "'", '"', "\n", "\r")):
+        raise ValueError(f"Invalid {field}")
+    return value
+
+
 def resolve_under_allowlist(path: str | Path, *, field: str = "path") -> Path:
     """Resolve path and require it to stay under an allowlisted root."""
     if path is None or str(path).strip() == "":

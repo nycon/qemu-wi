@@ -13,9 +13,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, is_unscoped_superadmin
+from app.core.url_safety import assert_outbound_https_url
 from app.models.cluster import ClusterNode, NodeStatus
 from app.models.user import User
 from app.schemas.cluster import (
@@ -27,6 +27,13 @@ from app.schemas.cluster import (
 )
 
 router = APIRouter(prefix="/cluster", tags=["Cluster"])
+
+
+def _validated_cluster_url(url: str) -> str:
+    try:
+        return assert_outbound_https_url(url.rstrip("/"), field="url", allow_private=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _node_response(node: ClusterNode) -> ClusterNodeResponse:
@@ -58,9 +65,9 @@ def _node_response(node: ClusterNode) -> ClusterNodeResponse:
 async def _fetch_node_data(node: ClusterNode) -> dict:
     """Fetch system info and VM list from a remote node."""
     headers = {"X-API-Key": node.api_key}
-    base = node.url.rstrip("/")
+    base = assert_outbound_https_url(node.url.rstrip("/"), field="url", allow_private=True)
 
-    async with httpx.AsyncClient(headers=headers, verify=False, timeout=15.0) as client:
+    async with httpx.AsyncClient(headers=headers, verify=True, timeout=15.0) as client:
         debug_resp = await client.get(f"{base}/api/v1/system/debug")
         debug_resp.raise_for_status()
         debug_data = debug_resp.json()
@@ -145,7 +152,7 @@ async def list_nodes(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
     result = await db.execute(
         select(ClusterNode).order_by(ClusterNode.name)
@@ -159,7 +166,7 @@ async def add_node(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
 
     existing = (await db.execute(
@@ -171,7 +178,7 @@ async def add_node(
     node = ClusterNode(
         name=body.name.strip(),
         description=body.description,
-        url=body.url.rstrip("/"),
+        url=_validated_cluster_url(body.url),
         api_key=body.api_key,
         status=NodeStatus.UNKNOWN,
         is_active=True,
@@ -192,7 +199,7 @@ async def update_node(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
 
     node = (await db.execute(
@@ -204,7 +211,7 @@ async def update_node(
     update_data = body.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         if key == "url" and value:
-            value = value.rstrip("/")
+            value = _validated_cluster_url(value)
         setattr(node, key, value)
 
     await db.flush()
@@ -218,7 +225,7 @@ async def remove_node(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
 
     node = (await db.execute(
@@ -242,7 +249,7 @@ async def sync_node(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Manually trigger a sync for a specific node."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
 
     node = (await db.execute(
@@ -261,7 +268,7 @@ async def sync_all_nodes(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Sync all active nodes."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
 
     result = await db.execute(
@@ -287,7 +294,7 @@ async def cluster_overview(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Aggregated overview of all cluster nodes using cached data."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Admin only")
 
     result = await db.execute(

@@ -277,7 +277,12 @@ export function VMDetailPage() {
           disable_password_login: false,
         },
       });
-      toast.success(`VM "${cloneName}" wird erstellt. Cloud-Passwort: ${password}`);
+      try {
+        await navigator.clipboard.writeText(password);
+        toast.success(`VM "${cloneName}" wird erstellt. Cloud-Passwort wurde in die Zwischenablage kopiert.`);
+      } catch {
+        toast.success(`VM "${cloneName}" wird erstellt. Bitte das gewählte Cloud-Passwort sicher speichern.`);
+      }
       navigate(`/vms/${clonedVm.id}`);
     } catch (err: unknown) {
       const detail = (err && typeof err === 'object' && 'response' in err)

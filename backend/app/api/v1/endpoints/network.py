@@ -13,7 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_http import AGENT_SSL_VERIFY
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import require_superadmin, get_current_user
+from app.core.dependencies import (
+    enforce_api_key_tenant_scope,
+    get_api_key_tenant_scope,
+    get_current_user,
+    is_unscoped_superadmin,
+    require_superadmin,
+)
 from app.models.network import AllocationStatus, IPAllocation, IPPool, PoolType, PortForward
 from app.models.tenant import Project, ProjectUser, Tenant
 from app.models.vm import VirtualMachine
@@ -89,11 +95,17 @@ async def list_ip_pools(
     ]
 
     scope_tenant_ids: list[uuid.UUID] = []
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        if tenant_id is not None and tenant_id != scoped:
+            raise HTTPException(status_code=403, detail="API key is scoped to a different tenant")
+        tenant_id = scoped
+
     if tenant_id is not None:
         if not current_user.is_superadmin and tenant_id not in membership_ids:
             raise HTTPException(status_code=403, detail="No access to this tenant")
         scope_tenant_ids = [tenant_id]
-    elif current_user.is_superadmin:
+    elif is_unscoped_superadmin(current_user):
         scope_tenant_ids = []  # global admin view
     else:
         scope_tenant_ids = membership_ids
@@ -511,10 +523,19 @@ async def _assert_port_forward_vm_access(
     vm: VirtualMachine,
 ) -> None:
     """Enforce tenant membership + VM ownership for port-forward operations."""
-    if current_user.is_superadmin:
+    from app.core.dependencies import enforce_api_key_tenant_scope, is_unscoped_superadmin
+
+    enforce_api_key_tenant_scope(current_user, vm.tenant_id)
+    if is_unscoped_superadmin(current_user):
         return
     if not _is_active_tenant_member(current_user, vm.tenant_id):
         raise HTTPException(status_code=403, detail="No access to this VM")
+    membership = next(
+        (m for m in (current_user.tenant_memberships or []) if m.tenant_id == vm.tenant_id and m.is_active),
+        None,
+    )
+    if membership and membership.role == UserRole.READONLY:
+        raise HTTPException(status_code=403, detail="Read-only users cannot manage port forwards")
     if _is_tenant_admin(current_user, vm.tenant_id):
         return
 
@@ -551,7 +572,10 @@ async def list_port_forwards(
         .join(VirtualMachine, VirtualMachine.id == PortForward.vm_id)
         .where(VirtualMachine.is_deleted.is_(False))
     )
-    if not current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        query = query.where(VirtualMachine.tenant_id == scoped)
+    elif not is_unscoped_superadmin(current_user):
         tenant_ids = [
             m.tenant_id for m in (current_user.tenant_memberships or []) if m.is_active
         ]
@@ -566,7 +590,7 @@ async def list_port_forwards(
 
     result = await db.execute(query)
     rows = list(result.scalars().all())
-    if current_user.is_superadmin:
+    if is_unscoped_superadmin(current_user):
         return rows
 
     # Non-admins: drop rules for VMs they cannot access.

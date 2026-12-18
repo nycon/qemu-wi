@@ -35,7 +35,7 @@ class User(Base, UUIDMixin, TimestampMixin):
     is_superadmin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # Two-Factor Authentication (TOTP)
-    totp_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    totp_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # SSH public keys (Fernet-encrypted JSON blob at rest)

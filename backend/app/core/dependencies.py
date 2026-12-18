@@ -30,6 +30,11 @@ def get_api_key_tenant_scope(user: User) -> uuid.UUID | None:
     return getattr(user, "_api_key_tenant_id", None)
 
 
+def is_unscoped_superadmin(user: User) -> bool:
+    """True only for superadmins that are not using a tenant-scoped API key."""
+    return bool(user.is_superadmin and get_api_key_tenant_scope(user) is None)
+
+
 def enforce_api_key_tenant_scope(user: User, tenant_id: uuid.UUID) -> None:
     """Reject cross-tenant access when the caller used a tenant-scoped API key."""
     scoped = get_api_key_tenant_scope(user)
@@ -122,27 +127,39 @@ async def get_current_user(
         return user
 
     # --- Method 2/3: JWT Bearer or httpOnly cookie ---
+    # Prefer a valid Bearer token; if it is stale, fall back to the access cookie
+    # so browser sessions survive an expired in-memory token.
     raw_token: str | None = None
+    payload = None
+    cookie_token = get_access_token_from_request(request)
+    candidates: list[str] = []
     if credentials and credentials.credentials:
-        raw_token = credentials.credentials
-    else:
-        raw_token = get_access_token_from_request(request)
+        candidates.append(credentials.credentials)
+    if cookie_token and cookie_token not in candidates:
+        candidates.append(cookie_token)
 
-    if not raw_token:
+    if not candidates:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required (Bearer token, session cookie, or X-API-Key)",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    try:
-        payload = decode_token(raw_token)
-    except ValueError:
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            payload = decode_token(candidate)
+            raw_token = candidate
+            break
+        except ValueError as exc:
+            last_error = exc
+            payload = None
+    if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
-        )
+        ) from last_error
 
     if payload.get("type") != "access":
         raise HTTPException(
@@ -178,6 +195,16 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or disabled",
+        )
+
+    from app.core.redis_client import get_user_session_epoch
+
+    token_epoch = int(payload.get("epoch") or 0)
+    current_epoch = await get_user_session_epoch(str(user.id))
+    if token_epoch != current_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired, please sign in again",
         )
 
     user._api_key_tenant_id = None  # type: ignore[attr-defined]
@@ -229,8 +256,20 @@ class RequireTenantRole:
         self,
         tenant_id: uuid.UUID,
         current_user: Annotated[User, Depends(get_current_user)],
+        db: Annotated[AsyncSession, Depends(get_db)],
     ) -> User:
         enforce_api_key_tenant_scope(current_user, tenant_id)
+
+        from app.models.tenant import Tenant
+
+        tenant = await db.get(Tenant, tenant_id)
+        if not tenant:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+        if not tenant.is_active and not current_user.is_superadmin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tenant is inactive",
+            )
 
         # Super admins bypass tenant role checks (unless API key is scoped — handled above)
         if current_user.is_superadmin:

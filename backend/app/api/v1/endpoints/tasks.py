@@ -10,7 +10,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import PaginationParams, get_current_user
+from app.core.dependencies import (
+    PaginationParams,
+    get_api_key_tenant_scope,
+    get_current_user,
+    is_unscoped_superadmin,
+)
 from app.models.task import Task, TaskStatus
 from app.models.tenant import Project, ProjectUser
 from app.models.user import User
@@ -31,7 +36,13 @@ async def list_tasks(
     """List tasks. Superadmins see all, users see their own."""
     query = select(Task)
 
-    if not current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        if tenant_id is not None and tenant_id != scoped:
+            raise HTTPException(status_code=403, detail="API key is scoped to a different tenant")
+        tenant_id = scoped
+
+    if not is_unscoped_superadmin(current_user):
         assigned_vm_ids_subq = (
             select(VirtualMachine.id)
             .where(
@@ -102,7 +113,10 @@ async def get_task(
         raise HTTPException(status_code=404, detail="Task not found")
 
     # Access control
-    if not current_user.is_superadmin and task.user_id != current_user.id:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None and task.tenant_id != scoped:
+        raise HTTPException(status_code=403, detail="API key is scoped to a different tenant")
+    if not is_unscoped_superadmin(current_user) and task.user_id != current_user.id:
         has_vm_access = False
         if task.resource_type == "virtual_machine" and task.resource_id:
             vm = await db.get(VirtualMachine, task.resource_id)
@@ -143,7 +157,10 @@ async def cancel_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    if not current_user.is_superadmin and task.user_id != current_user.id:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None and task.tenant_id != scoped:
+        raise HTTPException(status_code=403, detail="API key is scoped to a different tenant")
+    if not is_unscoped_superadmin(current_user) and task.user_id != current_user.id:
         has_vm_access = False
         if task.resource_type == "virtual_machine" and task.resource_id:
             vm = await db.get(VirtualMachine, task.resource_id)

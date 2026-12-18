@@ -57,13 +57,19 @@ let refreshInFlight: Promise<TokenResponse> | null = null;
 async function refreshSession(): Promise<TokenResponse> {
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = (async () => {
-    // Refresh token is read from httpOnly cookie by the backend
-    const { data } = await refreshClient.post<TokenResponse>('/auth/refresh', {});
-    if (data.access_token) {
-      setAccessToken(data.access_token);
-      return data;
+    const run = async () => {
+      // Refresh token is read from httpOnly cookie by the backend
+      const { data } = await refreshClient.post<TokenResponse>('/auth/refresh', {});
+      if (data.access_token) {
+        setAccessToken(data.access_token);
+        return data;
+      }
+      throw new Error('No access token from refresh');
+    };
+    if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+      return navigator.locks.request('qi-auth-refresh', run);
     }
-    throw new Error('No access token from refresh');
+    return run();
   })().finally(() => {
     refreshInFlight = null;
   });
@@ -240,9 +246,9 @@ export const vmApi = {
   createSnapshot: (tenantId: string, id: string, data: { name: string; description?: string }) =>
     api.post(`/tenants/${tenantId}/vms/${id}/snapshots`, data).then((r) => r.data),
   revertSnapshot: (tenantId: string, id: string, snapshotName: string) =>
-    api.post(`/tenants/${tenantId}/vms/${id}/snapshots/${snapshotName}/revert`).then((r) => r.data),
+    api.post(`/tenants/${tenantId}/vms/${id}/snapshots/${encodeURIComponent(snapshotName)}/revert`).then((r) => r.data),
   deleteSnapshot: (tenantId: string, id: string, snapshotName: string) =>
-    api.delete(`/tenants/${tenantId}/vms/${id}/snapshots/${snapshotName}`).then((r) => r.data),
+    api.delete(`/tenants/${tenantId}/vms/${id}/snapshots/${encodeURIComponent(snapshotName)}`).then((r) => r.data),
   clone: (tenantId: string, id: string, data: { name: string; project_id: string; ip_pool_id?: string; cloud_init_identity: { hostname: string; default_user: string; password?: string; ssh_authorized_keys?: string[]; disable_password_login: boolean } }) =>
     api.post<VirtualMachine>(`/tenants/${tenantId}/vms/${id}/clone`, data).then((r) => r.data),
   // Secondary NICs
@@ -314,7 +320,7 @@ export const vmApi = {
     api.get<{ task_id: string; status: string; file_name?: string; file_size_bytes?: number; error?: string; created_at?: string; completed_at?: string }>(`/tenants/${tenantId}/vms/${vmId}/export/status`).then((r) => r.data),
   downloadExport: (tenantId: string, vmId: string) =>
     api.get(`/tenants/${tenantId}/vms/${vmId}/export/download`, { responseType: 'blob' }).then((r) => r.data),
-  importVM: (tenantId: string, data: { name: string; vcpus?: number; ram_mb?: number; disk_size_gb?: number; project_id?: string; storage_pool_id?: string; bridge?: string }) =>
+  importVM: (tenantId: string, data: { name: string; vcpus?: number; ram_mb?: number; disk_size_gb?: number; project_id: string; ip_pool_id: string; storage_pool_id?: string }) =>
     api.post<{ vm_id: string; domain_name: string; status: string; upload_url: string }>(`/tenants/${tenantId}/vms/import`, data).then((r) => r.data),
   finalizeImport: (tenantId: string, vmId: string) =>
     api.post<{ task_id: string; status: string; message: string }>(`/tenants/${tenantId}/vms/${vmId}/import/finalize`).then((r) => r.data),

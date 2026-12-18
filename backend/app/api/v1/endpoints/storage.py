@@ -10,7 +10,12 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_superadmin
+from app.core.dependencies import (
+    get_api_key_tenant_scope,
+    get_current_user,
+    is_unscoped_superadmin,
+    require_superadmin,
+)
 from app.models.storage import CloudImage, StoragePool
 from app.models.tenant import Tenant
 from app.models.user import User
@@ -82,7 +87,13 @@ async def list_storage_pools(
 
     query = select(StoragePool).order_by(StoragePool.name)
 
-    if current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None:
+        if tenant_id is not None and tenant_id != scoped:
+            raise HTTPException(status_code=403, detail="API key is scoped to a different tenant")
+        tenant_id = scoped
+
+    if is_unscoped_superadmin(current_user):
         if tenant_id is not None:
             query = query.where(
                 or_(StoragePool.tenant_id.is_(None), StoragePool.tenant_id == tenant_id)
@@ -264,7 +275,7 @@ async def list_cloud_images(
     Superadmins additionally see non-public active images.
     """
     query = select(CloudImage).where(CloudImage.is_active.is_(True))
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         query = query.where(CloudImage.is_public.is_(True))
     result = await db.execute(query.order_by(CloudImage.os_type, CloudImage.os_version))
     return result.scalars().all()
@@ -278,6 +289,13 @@ async def create_cloud_image(
 ):
     """Register a new cloud image. If download_url is provided, starts async download."""
     from app.models.storage import ImageDownloadStatus
+    from app.core.url_safety import assert_public_https_url
+
+    if body.download_url:
+        try:
+            assert_public_https_url(body.download_url, field="download_url")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     image = CloudImage(
         **body.model_dump(),
@@ -416,7 +434,7 @@ async def get_cloud_image(
     image = result.scalar_one_or_none()
     if not image or not image.is_active:
         raise HTTPException(status_code=404, detail="Cloud image not found")
-    if not image.is_public and not current_user.is_superadmin:
+    if not image.is_public and not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=404, detail="Cloud image not found")
     return image
 
@@ -437,6 +455,12 @@ async def retry_cloud_image_download(
 
     if not image.download_url:
         raise HTTPException(status_code=400, detail="No download URL available")
+
+    from app.core.url_safety import assert_public_https_url
+    try:
+        assert_public_https_url(image.download_url, field="download_url")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if image.download_status == ImageDownloadStatus.DOWNLOADING:
         raise HTTPException(status_code=409, detail="Download already in progress")

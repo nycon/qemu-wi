@@ -76,14 +76,12 @@ class LibvirtService:
 
         Returns the domain UUID.
         """
-        # Clean up stale domain with same name (from previous failed attempts)
+        # Never destroy a live/existing domain on name collision — that can kill
+        # an unrelated VM. Callers must pick unique domain names.
         try:
-            old_domain = self.conn.lookupByName(domain_name)
-            if old_domain:
-                if old_domain.isActive():
-                    old_domain.destroy()
-                self._undefine_domain(old_domain)
-                print(f"[Libvirt] Stale domain '{domain_name}' cleaned up")
+            existing = self.conn.lookupByName(domain_name)
+            if existing:
+                raise RuntimeError(f"Domain '{domain_name}' already exists")
         except libvirt.libvirtError:
             pass  # Domain doesn't exist, that's fine
 
@@ -738,7 +736,12 @@ class LibvirtService:
         Supports both host bridges (type='bridge') and libvirt virtual
         networks (type='network') via the 'network:' prefix.
         """
+        from services.path_security import assert_safe_bridge, assert_safe_mac, assert_safe_name
+
         nic_model = model or "virtio"
+        assert_safe_mac(mac_address)
+        assert_safe_bridge(bridge)
+        assert_safe_name(nic_model, field="nic_model")
         if bridge.startswith("network:"):
             # Libvirt virtual network (e.g. NAT via virbr0)
             net_name = bridge.split(":", 1)[1]

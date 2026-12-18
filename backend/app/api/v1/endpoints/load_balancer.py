@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_http import AGENT_SSL_VERIFY
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_api_key_tenant_scope, get_current_user, is_unscoped_superadmin
 from app.models.load_balancer import LBAlgorithm, LBProtocol, LBTarget, LoadBalancer
 from app.models.network import AllocationStatus, IPAllocation, IPPool, PoolType
 from app.models.user import TenantUser, User
@@ -461,9 +461,16 @@ async def list_load_balancers(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if is_unscoped_superadmin(current_user):
         result = await db.execute(
             select(LoadBalancer).order_by(LoadBalancer.created_at.desc())
+        )
+    elif scoped is not None:
+        result = await db.execute(
+            select(LoadBalancer)
+            .where(LoadBalancer.tenant_id == scoped)
+            .order_by(LoadBalancer.created_at.desc())
         )
     else:
         memberships = list((await db.execute(
@@ -489,7 +496,7 @@ async def list_ip_choices(
     vm_id: uuid.UUID | None = None,
 ):
     """NAT IPs of a VM + free public IPs from external subnets."""
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     public = await _list_public_pool_ips(db)
@@ -524,11 +531,14 @@ async def get_load_balancer(
     )).scalar_one_or_none()
     if not lb:
         raise HTTPException(status_code=404, detail="Load balancer not found")
-    if not current_user.is_superadmin:
+    scoped = get_api_key_tenant_scope(current_user)
+    if scoped is not None and lb.tenant_id != scoped:
+        raise HTTPException(status_code=404, detail="Load balancer not found")
+    if not is_unscoped_superadmin(current_user):
         tenant_ids = [
             m.tenant_id for m in (current_user.tenant_memberships or []) if getattr(m, "is_active", True)
         ]
-        if lb.tenant_id not in tenant_ids:
+        if scoped is None and lb.tenant_id not in tenant_ids:
             raise HTTPException(status_code=404, detail="Load balancer not found")
     return await _build_response(db, lb)
 
@@ -539,7 +549,7 @@ async def create_load_balancer(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     # Resolve tenant without scalar_one (admins may have multiple memberships)
@@ -630,7 +640,7 @@ async def update_load_balancer(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     lb = (await db.execute(
@@ -678,7 +688,7 @@ async def delete_load_balancer(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     lb = (await db.execute(
@@ -726,7 +736,7 @@ async def add_target(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     lb = (await db.execute(
@@ -795,7 +805,7 @@ async def update_target(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     target = (await db.execute(
@@ -852,7 +862,7 @@ async def remove_target(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    if not current_user.is_superadmin:
+    if not is_unscoped_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only admins can manage load balancers")
 
     target = (await db.execute(

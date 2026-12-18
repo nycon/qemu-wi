@@ -98,6 +98,21 @@ def _find_latest_virtio_iso() -> str | None:
     return str(candidates[0]) if candidates else None
 
 
+def _assert_agent_secrets() -> None:
+    """Refuse to start with placeholder credentials."""
+    insecure = {
+        "",
+        "CHANGE-ME-AGENT-TOKEN",
+        "change-me-agent-token",
+        "change-me-jwt-secret",
+        "CHANGE-ME-JWT-SECRET",
+    }
+    if agent_settings.AGENT_TOKEN in insecure or len(agent_settings.AGENT_TOKEN) < 24:
+        raise RuntimeError("AGENT_TOKEN is missing or uses an insecure default")
+    if agent_settings.JWT_SECRET_KEY in insecure or len(agent_settings.JWT_SECRET_KEY) < 24:
+        raise RuntimeError("JWT_SECRET_KEY is missing or uses an insecure default")
+
+
 def _bootstrap_host_network():
     """Re-apply sysctl and port-forwards after host reboot (iptables-persistent alone is not enough)."""
     import subprocess
@@ -143,6 +158,7 @@ def _bootstrap_host_network():
 async def lifespan(app: FastAPI):
     """Application startup/shutdown."""
     print("Host Agent starting...")
+    _assert_agent_secrets()
     _bootstrap_host_network()
     try:
         enabled = libvirt_svc.ensure_all_vm_autostart()
@@ -167,6 +183,9 @@ app = FastAPI(
     title="QEMU Interface Host Agent",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
 
@@ -247,7 +266,13 @@ class AttachVirtIORequest(BaseModel):
 
 @app.get("/health")
 async def health():
-    """Agent health check with system metrics."""
+    """Unauthenticated liveness probe. Host metrics require the agent token."""
+    return {"status": "healthy"}
+
+
+@app.get("/api/v1/health/metrics")
+async def health_metrics(token: AuthDep):
+    """Authenticated host metrics for the control plane."""
     return {
         "status": "healthy",
         "cpu_percent": psutil.cpu_percent(),
@@ -445,7 +470,11 @@ async def provision_vm(
         )
 
     except Exception as e:
-        # Cleanup on failure
+        # Cleanup on failure (disk, seed, leftover domain)
+        try:
+            libvirt_svc.delete_vm(body.domain_name)
+        except Exception:
+            pass
         try:
             storage_svc.delete_vm_storage(body.vm_id)
             cloudinit_svc.cleanup_seed(body.vm_id)
@@ -563,6 +592,10 @@ async def attach_virtio_media(domain_name: str, body: AttachVirtIORequest, token
 async def delete_vm(domain_name: str, token: AuthDep, vm_id: str = Query(...)):
     """Delete a VM: undefine domain, delete storage, cleanup cloud-init."""
     try:
+        from services.path_security import assert_safe_id
+
+        assert_safe_id(domain_name, field="domain_name")
+        assert_safe_id(vm_id, field="vm_id")
         # Best-effort: drop DHCP host reservation if this domain was on a libvirt network.
         try:
             domain = libvirt_svc.conn.lookupByName(domain_name)
@@ -671,23 +704,10 @@ async def websocket_vnc_proxy(websocket: WebSocket, token: str = "", domain: str
             await websocket.close(code=1008, reason="Domain mismatch")
             return
         if not vnc_port:
-            try:
-                # Only resolve via domain when mapping is missing AND domain matches
-                # the conventional vm-<idprefix> form derived from the JWT vm_id.
-                expected_prefix = f"vm-{lookup_id.replace('-', '')[:12]}"
-                alt_prefix = f"vm-{lookup_id[:8]}"
-                if domain not in (expected_prefix, alt_prefix) and not (
-                    domain.startswith("vm-") and lookup_id.replace("-", "").startswith(domain[3:])
-                ):
-                    await websocket.close(code=1008, reason="Unauthorized domain")
-                    return
-                vnc_port = libvirt_svc.get_vm_vnc_port(domain)
-                if vnc_port:
-                    _save_vnc_mapping(lookup_id, domain, vnc_port)
-                    mapped_domain = domain
-                    print(f"[VNC Proxy] Resolved VNC via verified domain: {domain} -> port {vnc_port}")
-            except Exception as e:
-                print(f"[VNC Proxy] Provided-domain lookup failed: {e}")
+            # Without a stored mapping, only accept an exact domain that is already
+            # bound to this VM. Prefix matching allowed short names like vm-a.
+            await websocket.close(code=1008, reason="Unauthorized domain")
+            return
 
     if not vnc_port and mapped_domain:
         try:
@@ -711,7 +731,7 @@ async def websocket_vnc_proxy(websocket: WebSocket, token: str = "", domain: str
         await websocket.close(code=1011, reason=f"VNC connection failed")
         return
 
-    print(f"[VNC Proxy] Connected to VNC port {vnc_port} for token {token[:8]}...")
+    print(f"[VNC Proxy] Connected to VNC port {vnc_port} for VM {lookup_id[:8]}...")
 
     async def ws_to_vnc():
         """Forward WebSocket messages to VNC."""
@@ -863,6 +883,10 @@ async def create_nat_network(body: NATNetworkRequest, token: AuthDep):
     try:
         net = ipaddress.ip_network(body.network, strict=False)
         gw = ipaddress.ip_address(body.gateway)
+        if net.overlaps(ipaddress.ip_network("172.16.0.0/12")):
+            raise ValueError("Tenant networks must not overlap Docker 172.16.0.0/12")
+        if gw not in net:
+            raise ValueError("Gateway must be inside the network CIDR")
         netmask = str(net.netmask)
         dhcp_start = dhcp_end = None
         if body.enable_dhcp:
@@ -951,6 +975,10 @@ async def create_internal_network(body: InternalNetworkRequest, token: AuthDep):
     try:
         net = ipaddress.ip_network(body.network, strict=False)
         gw = ipaddress.ip_address(body.gateway)
+        if net.overlaps(ipaddress.ip_network("172.16.0.0/12")):
+            raise ValueError("Tenant networks must not overlap Docker 172.16.0.0/12")
+        if gw not in net:
+            raise ValueError("Gateway must be inside the network CIDR")
         netmask = str(net.netmask)
         dhcp_start = dhcp_end = None
         if body.enable_dhcp:
@@ -2751,7 +2779,11 @@ async def setup_ssl(body: SSLSetupRequest, token: AuthDep):
     if not domain:
         raise HTTPException(status_code=400, detail="Domain is required")
 
-    if " " in domain or "/" in domain:
+    from services.path_security import assert_hostname
+
+    try:
+        domain = assert_hostname(domain, field="domain")
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid domain format")
 
     steps = []
@@ -3309,11 +3341,19 @@ async def create_snapshot(domain_name: str, body: SnapshotCreate, token: AuthDep
     except Exception:
         raise HTTPException(status_code=404, detail=f"Domain '{domain_name}' not found")
 
-    # Build snapshot XML
-    snap_xml = f"""<domainsnapshot>
-  <name>{body.name}</name>
-  <description>{body.description}</description>
-</domainsnapshot>"""
+    from services.path_security import assert_safe_id, assert_safe_name
+    import xml.etree.ElementTree as ET
+
+    try:
+        assert_safe_id(domain_name, field="domain_name")
+        assert_safe_name(body.name, field="snapshot_name")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    snap_el = ET.Element("domainsnapshot")
+    ET.SubElement(snap_el, "name").text = body.name
+    ET.SubElement(snap_el, "description").text = body.description or ""
+    snap_xml = ET.tostring(snap_el, encoding="unicode")
 
     try:
         snap = dom.snapshotCreateXML(snap_xml, 0)
@@ -3736,18 +3776,35 @@ async def attach_disk(body: DiskAttachRequest, token: AuthDep):
     """
     import xml.etree.ElementTree as ET
     import libvirt as libvirt_mod
+    from services.path_security import (
+        assert_disk_bus,
+        assert_disk_format,
+        assert_safe_id,
+        assert_target_dev,
+        resolve_under_allowlist,
+    )
 
-    if not os.path.exists(body.disk_path):
+    try:
+        assert_safe_id(body.domain_name, field="domain_name")
+        disk_path = str(resolve_under_allowlist(body.disk_path, field="disk_path"))
+        disk_format = assert_disk_format(body.disk_format)
+        target_dev = assert_target_dev(body.target_dev)
+        bus = assert_disk_bus(body.bus)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not os.path.exists(disk_path):
         raise HTTPException(status_code=404, detail="Disk file not found")
 
     dom = libvirt_svc._get_domain(body.domain_name)
 
-    disk_xml = f"""<disk type='file' device='disk'>
-  <driver name='qemu' type='{body.disk_format}' cache='writeback' discard='unmap'/>
-  <source file='{body.disk_path}'/>
-  <target dev='{body.target_dev}' bus='{body.bus}'/>
-  {"<readonly/>" if body.readonly else ""}
-</disk>"""
+    disk_el = ET.Element("disk", {"type": "file", "device": "disk"})
+    ET.SubElement(disk_el, "driver", {"name": "qemu", "type": disk_format, "cache": "writeback", "discard": "unmap"})
+    ET.SubElement(disk_el, "source", {"file": disk_path})
+    ET.SubElement(disk_el, "target", {"dev": target_dev, "bus": bus})
+    if body.readonly:
+        ET.SubElement(disk_el, "readonly")
+    disk_xml = ET.tostring(disk_el, encoding="unicode")
 
     state, _ = dom.state()
     is_running = state == libvirt_mod.VIR_DOMAIN_RUNNING
@@ -3757,7 +3814,7 @@ async def attach_disk(body: DiskAttachRequest, token: AuthDep):
         try:
             flags = libvirt_mod.VIR_DOMAIN_AFFECT_LIVE | libvirt_mod.VIR_DOMAIN_AFFECT_CONFIG
             dom.attachDeviceFlags(disk_xml, flags)
-            return {"status": "success", "hot_attach": True, "target_dev": body.target_dev}
+            return {"status": "success", "hot_attach": True, "target_dev": target_dev}
         except libvirt_mod.libvirtError as e:
             raise HTTPException(status_code=500, detail=f"Hot-attach failed: {e}")
     else:
@@ -3771,7 +3828,7 @@ async def attach_disk(body: DiskAttachRequest, token: AuthDep):
             new_xml = ET.tostring(root, encoding="unicode")
             conn = libvirt_svc.conn
             conn.defineXML(new_xml)
-            return {"status": "success", "hot_attach": False, "target_dev": body.target_dev}
+            return {"status": "success", "hot_attach": False, "target_dev": target_dev}
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Attach failed: {e}")
 
@@ -3829,15 +3886,21 @@ async def detach_disk(body: DiskDetachRequest, token: AuthDep):
 @app.post("/api/v1/disks/resize")
 async def resize_disk_api(body: DiskResizeAPIRequest, token: AuthDep):
     """Resize a disk (grow only). VM should be stopped for safety."""
-    if not os.path.exists(body.disk_path):
+    from services.path_security import resolve_under_allowlist
+
+    try:
+        disk_path = str(resolve_under_allowlist(body.disk_path, field="disk_path"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.exists(disk_path):
         raise HTTPException(status_code=404, detail="Disk file not found")
 
     try:
-        storage_svc.resize_volume(body.disk_path, body.new_size_gb)
-        file_size = os.path.getsize(body.disk_path)
+        storage_svc.resize_volume(disk_path, body.new_size_gb)
+        file_size = os.path.getsize(disk_path)
         return {
             "status": "success",
-            "disk_path": body.disk_path,
+            "disk_path": disk_path,
             "new_size_gb": body.new_size_gb,
             "file_size_bytes": file_size,
         }
@@ -3848,10 +3911,11 @@ async def resize_disk_api(body: DiskResizeAPIRequest, token: AuthDep):
 @app.delete("/api/v1/disks/file")
 async def delete_disk_file(disk_path: str = Query(...), token: AuthDep = None):
     """Delete a disk file from the filesystem."""
-    safe_path = os.path.realpath(disk_path)
-    storage_base = os.path.realpath(agent_settings.STORAGE_BASE_PATH)
+    from services.path_security import resolve_under_allowlist
 
-    if not safe_path.startswith(storage_base):
+    try:
+        safe_path = str(resolve_under_allowlist(disk_path, field="disk_path"))
+    except ValueError:
         raise HTTPException(status_code=403, detail="Cannot delete files outside storage path")
 
     if not os.path.exists(safe_path):
@@ -3885,6 +3949,9 @@ async def regenerate_seed(body: RegenerateSeedRequest, token: AuthDep):
     Used after IP or network config changes.
     """
     try:
+        from services.path_security import assert_safe_id
+
+        assert_safe_id(body.vm_id, field="vm_id")
         seed_path = cloudinit_svc.create_seed_image(
             vm_id=body.vm_id,
             userdata=body.cloud_init_userdata,
@@ -3924,8 +3991,19 @@ class ProxySSLRequest(BaseModel):
     domain: str
 
 
+def _validate_proxy_rule(rule: ProxyRule) -> None:
+    import ipaddress
+    from services.path_security import assert_hostname
+
+    assert_hostname(rule.domain, field="domain")
+    ipaddress.ip_address(rule.target_ip)
+    if not (1 <= int(rule.target_port) <= 65535):
+        raise ValueError("Invalid target_port")
+
+
 def _generate_nginx_vhost(rule: ProxyRule) -> str:
     """Generate an Nginx server block for a proxy rule."""
+    _validate_proxy_rule(rule)
     ws_config = ""
     if rule.websocket_support:
         ws_config = """
@@ -4024,6 +4102,10 @@ async def apply_proxy_rules(body: ProxyApplyRequest, token: AuthDep):
     # Write new configs
     written = []
     for rule in body.rules:
+        try:
+            _validate_proxy_rule(rule)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid proxy rule: {exc}") from exc
         safe_domain = rule.domain.replace(".", "_").replace("*", "wildcard")
         filename = f"proxy_{safe_domain}.conf"
         filepath = os.path.join(PROXY_CONF_DIR, filename)
@@ -4260,9 +4342,16 @@ async def create_backup(body: BackupCreateRequest, token: AuthDep):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to resolve VM disk: {e}")
 
-    safe_name = body.backup_name.replace(" ", "_").replace("/", "_")[:50]
+    from services.path_security import assert_safe_id, resolve_under_root
+
+    try:
+        assert_safe_id(body.backup_id, field="backup_id")
+        assert_safe_id(body.domain_name, field="domain_name")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in body.backup_name)[:50] or "backup"
     backup_filename = f"{body.backup_id}_{safe_name}.qcow2"
-    backup_path = os.path.join(BACKUP_DIR, backup_filename)
+    backup_path = str(resolve_under_root(os.path.join(BACKUP_DIR, backup_filename), BACKUP_DIR, field="backup_path"))
 
     try:
         mode = "offline"
@@ -4513,13 +4602,44 @@ async def delete_export(filename: str, token: AuthDep):
     return {"status": "success", "message": "Export deleted"}
 
 
+def _import_base_path(storage_base_path: str | None) -> Path:
+    from services.path_security import resolve_under_allowlist
+
+    raw = storage_base_path or agent_settings.STORAGE_BASE_PATH
+    return resolve_under_allowlist(raw, field="storage_base_path")
+
+
+def _import_vm_dir(vm_id: str, storage_base_path: str | None = None) -> Path:
+    from services.path_security import assert_safe_id, resolve_under_allowlist
+
+    assert_safe_id(vm_id, field="vm_id")
+    if storage_base_path:
+        base = _import_base_path(storage_base_path)
+        return resolve_under_allowlist(base / vm_id, field="vm_dir")
+    # Search allowlisted roots for a previously prepared directory.
+    from services.path_security import allowed_roots
+
+    for root in allowed_roots():
+        candidate = root / vm_id
+        if candidate.is_dir():
+            return resolve_under_allowlist(candidate, field="vm_dir")
+    return resolve_under_allowlist(Path(agent_settings.STORAGE_BASE_PATH) / vm_id, field="vm_dir")
+
+
 @app.post("/api/v1/vms/import/prepare")
 async def prepare_import(body: VMImportRequest, token: AuthDep):
     """Prepare storage directory for an imported VM disk."""
-    base_path = Path(body.storage_base_path) if body.storage_base_path else Path(agent_settings.STORAGE_BASE_PATH)
-    vm_dir = base_path / body.vm_id
+    from services.path_security import assert_disk_format, assert_safe_id
+
+    try:
+        assert_safe_id(body.vm_id, field="vm_id")
+        assert_safe_id(body.domain_name, field="domain_name")
+        disk_format = assert_disk_format(body.disk_format)
+        vm_dir = _import_vm_dir(body.vm_id, body.storage_base_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     vm_dir.mkdir(parents=True, exist_ok=True)
-    disk_path = str(vm_dir / f"disk.{body.disk_format}")
+    disk_path = str(vm_dir / f"disk.{disk_format}")
     return {"status": "ready", "disk_path": disk_path, "vm_dir": str(vm_dir)}
 
 
@@ -4529,8 +4649,10 @@ async def upload_import_disk(vm_id: str, request, token: AuthDep):
     import subprocess
     import json as json_mod
 
-    base_path = Path(agent_settings.STORAGE_BASE_PATH)
-    vm_dir = base_path / vm_id
+    try:
+        vm_dir = _import_vm_dir(vm_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     disk_path = vm_dir / "disk.qcow2"
 
     if not vm_dir.exists():
@@ -4573,9 +4695,22 @@ async def upload_import_disk(vm_id: str, request, token: AuthDep):
 async def register_imported_vm(vm_id: str, body: VMImportRequest, token: AuthDep):
     """Register an imported VM in libvirt (define the domain). Disk must exist."""
     import subprocess
+    from services.path_security import (
+        assert_disk_format,
+        assert_safe_bridge,
+        assert_safe_id,
+        assert_safe_mac,
+    )
 
-    base_path = Path(body.storage_base_path) if body.storage_base_path else Path(agent_settings.STORAGE_BASE_PATH)
-    disk_path = base_path / vm_id / f"disk.{body.disk_format}"
+    try:
+        assert_safe_id(vm_id, field="vm_id")
+        assert_safe_id(body.domain_name, field="domain_name")
+        disk_format = assert_disk_format(body.disk_format)
+        bridge = assert_safe_bridge(body.bridge)
+        vm_dir = _import_vm_dir(vm_id, body.storage_base_path)
+        disk_path = vm_dir / f"disk.{disk_format}"
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not disk_path.exists():
         raise HTTPException(status_code=404, detail="Disk not found. Upload the disk first.")
@@ -4599,36 +4734,51 @@ async def register_imported_vm(vm_id: str, body: VMImportRequest, token: AuthDep
         pass
 
     mac = body.mac_address or f"52:54:00:{os.urandom(1).hex()}:{os.urandom(1).hex()}:{os.urandom(1).hex()}"
+    try:
+        mac = assert_safe_mac(mac)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    domain_xml = f"""<domain type='kvm'>
-  <name>{body.domain_name}</name>
-  <memory unit='MiB'>{body.ram_mb}</memory>
-  <vcpu placement='static'>{body.vcpus}</vcpu>
-  <os><type arch='x86_64' machine='pc-q35-6.2'>hvm</type><boot dev='hd'/></os>
-  <features><acpi/><apic/></features>
-  <cpu mode='host-passthrough'/>
-  <devices>
-    <emulator>/usr/bin/qemu-system-x86_64</emulator>
-    <disk type='file' device='disk'>
-      <driver name='qemu' type='{body.disk_format}' cache='writeback' discard='unmap'/>
-      <source file='{disk_path}'/>
-      <target dev='vda' bus='virtio'/>
-    </disk>
-    <interface type='bridge'>
-      <mac address='{mac}'/>
-      <source bridge='{body.bridge}'/>
-      <model type='virtio'/>
-    </interface>
-    <channel type='unix'>
-      <source mode='bind' path='/var/lib/libvirt/qemu/channel/target/{body.domain_name}.org.qemu.guest_agent.0'/>
-      <target type='virtio' name='org.qemu.guest_agent.0'/>
-    </channel>
-    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>
-    <video><model type='virtio'/></video>
-    <serial type='pty'><target port='0'/></serial>
-    <console type='pty'><target type='serial' port='0'/></console>
-  </devices>
-</domain>"""
+    import xml.etree.ElementTree as ET
+
+    domain_el = ET.Element("domain", {"type": "kvm"})
+    ET.SubElement(domain_el, "name").text = body.domain_name
+    ET.SubElement(domain_el, "memory", {"unit": "MiB"}).text = str(int(body.ram_mb))
+    ET.SubElement(domain_el, "vcpu", {"placement": "static"}).text = str(int(body.vcpus))
+    os_el = ET.SubElement(domain_el, "os")
+    ET.SubElement(os_el, "type", {"arch": "x86_64", "machine": "pc-q35-6.2"}).text = "hvm"
+    ET.SubElement(os_el, "boot", {"dev": "hd"})
+    features = ET.SubElement(domain_el, "features")
+    ET.SubElement(features, "acpi")
+    ET.SubElement(features, "apic")
+    ET.SubElement(domain_el, "cpu", {"mode": "host-passthrough"})
+    devices = ET.SubElement(domain_el, "devices")
+    ET.SubElement(devices, "emulator").text = "/usr/bin/qemu-system-x86_64"
+    disk_el = ET.SubElement(devices, "disk", {"type": "file", "device": "disk"})
+    ET.SubElement(disk_el, "driver", {"name": "qemu", "type": disk_format, "cache": "writeback", "discard": "unmap"})
+    ET.SubElement(disk_el, "source", {"file": str(disk_path)})
+    ET.SubElement(disk_el, "target", {"dev": "vda", "bus": "virtio"})
+    iface = ET.SubElement(devices, "interface", {"type": "bridge"})
+    ET.SubElement(iface, "mac", {"address": mac})
+    if bridge.startswith("network:"):
+        ET.SubElement(iface, "source", {"network": bridge.split(":", 1)[1]})
+    else:
+        ET.SubElement(iface, "source", {"bridge": bridge})
+    ET.SubElement(iface, "model", {"type": "virtio"})
+    channel = ET.SubElement(devices, "channel", {"type": "unix"})
+    ET.SubElement(channel, "source", {
+        "mode": "bind",
+        "path": f"/var/lib/libvirt/qemu/channel/target/{body.domain_name}.org.qemu.guest_agent.0",
+    })
+    ET.SubElement(channel, "target", {"type": "virtio", "name": "org.qemu.guest_agent.0"})
+    ET.SubElement(devices, "graphics", {"type": "vnc", "port": "-1", "autoport": "yes", "listen": "127.0.0.1"})
+    video = ET.SubElement(devices, "video")
+    ET.SubElement(video, "model", {"type": "virtio"})
+    serial = ET.SubElement(devices, "serial", {"type": "pty"})
+    ET.SubElement(serial, "target", {"port": "0"})
+    console = ET.SubElement(devices, "console", {"type": "pty"})
+    ET.SubElement(console, "target", {"type": "serial", "port": "0"})
+    domain_xml = ET.tostring(domain_el, encoding="unicode")
 
     try:
         conn = libvirt_svc.conn
@@ -4842,7 +4992,19 @@ async def apply_lb_config(body: LBApplyRequest, token: AuthDep):
         os.remove(f)
 
     written = []
+    import ipaddress as _ipaddress
     for lb in body.load_balancers:
+        try:
+            if not (1 <= int(lb.listen_port) <= 65535):
+                raise ValueError("Invalid listen_port")
+            for upstream in lb.upstreams:
+                _ipaddress.ip_address(upstream.ip)
+                if not (1 <= int(upstream.port) <= 65535):
+                    raise ValueError("Invalid upstream port")
+            if lb.public_ip:
+                _ipaddress.ip_address(str(lb.public_ip).split("/")[0])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid load balancer: {exc}") from exc
         safe_name = re.sub(r"[^a-z0-9_]+", "_", lb.name.lower()).strip("_") or "lb"
         prefix = "stream" if lb.protocol == "tcp" else "http"
         filename = f"{prefix}_{safe_name}.conf"

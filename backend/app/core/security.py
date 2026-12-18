@@ -39,6 +39,7 @@ def create_access_token(
         "iat": now,
         "exp": now + expires_delta,
         "type": "access",
+        "jti": secrets.token_hex(16),
     }
     if extra_claims:
         claims.update(extra_claims)

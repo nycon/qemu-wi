@@ -15,6 +15,7 @@ import httpx
 
 from app.core.agent_http import AGENT_SSL_VERIFY
 from app.core.config import settings
+from app.services.cloud_init_sanitize import unseal_cloud_init_secrets
 from app.workers.celery_app import celery_app
 
 AGENT_BASE_URL = settings.HOST_AGENT_URL
@@ -183,7 +184,7 @@ def task_vm_create(self, vm_id: str, task_id: str):
             "bridge": vm.bridge or "br0",
             "guest_ip": guest_ip,
             "secondary_interfaces": vm.secondary_interfaces or [],
-            "cloud_init_userdata": vm.cloud_init_userdata or {},
+            "cloud_init_userdata": unseal_cloud_init_secrets(vm.cloud_init_userdata or {}) or {},
             "cloud_init_metadata": vm.cloud_init_metadata or {},
             "cloud_init_network": vm.cloud_init_network,
             "start_after_create": start_after_create,
@@ -706,7 +707,7 @@ def task_vm_clone(self, vm_id: str, task_id: str):
                     "new_vm_id": str(vm.id),
                     "mac_address": vm.mac_address,
                     "bridge": vm.bridge,
-                    "cloud_init_userdata": vm.cloud_init_userdata or {},
+                    "cloud_init_userdata": unseal_cloud_init_secrets(vm.cloud_init_userdata or {}) or {},
                     "cloud_init_metadata": vm.cloud_init_metadata or {},
                     "cloud_init_network": vm.cloud_init_network,
                 },

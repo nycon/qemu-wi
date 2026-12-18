@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowUpTrayIcon,
@@ -9,8 +9,8 @@ import {
 } from '@heroicons/react/24/outline';
 import toast from 'react-hot-toast';
 import { useTenantStore } from '@/store/tenantStore';
-import { vmApi, storageApi, ipamApi } from '@/services/api';
-import type { StoragePool, IPPool } from '@/types';
+import { vmApi, storageApi, ipamApi, projectApi } from '@/services/api';
+import type { StoragePool, IPPool, Project } from '@/types';
 
 type ImportStep = 'config' | 'upload' | 'registering' | 'done' | 'error';
 
@@ -20,6 +20,8 @@ export function VMImportPage() {
 
   const [step, setStep] = useState<ImportStep>('config');
   const [storagePools, setStoragePools] = useState<StoragePool[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [ipPools, setIpPools] = useState<IPPool[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [vmId, setVmId] = useState<string | null>(null);
@@ -31,22 +33,33 @@ export function VMImportPage() {
     ram_mb: 2048,
     disk_size_gb: 20,
     storage_pool_id: '',
-    bridge: 'virbr0',
+    project_id: '',
+    ip_pool_id: '',
   });
   const [file, setFile] = useState<File | null>(null);
 
   useEffect(() => {
-    storageApi.listPools(currentTenant ? { tenant_id: currentTenant.id } : undefined).then((pools) => {
+    if (!currentTenant) return;
+    storageApi.listPools({ tenant_id: currentTenant.id }).then((pools) => {
       const active = pools.filter((p) => p.is_active);
       setStoragePools(active);
       const def = active.find((p) => p.is_default);
       if (def) setForm((f) => ({ ...f, storage_pool_id: def.id }));
     }).catch(() => {});
+    projectApi.list(currentTenant.id).then((items) => {
+      setProjects(items);
+      if (items.length === 1) setForm((f) => ({ ...f, project_id: f.project_id || items[0].id }));
+    }).catch(() => setProjects([]));
+    ipamApi.listPools({ tenant_id: currentTenant.id }).then((pools) => {
+      const usable = pools.filter((p) => p.is_active && p.available_ips > 0);
+      setIpPools(usable);
+      if (usable.length === 1) setForm((f) => ({ ...f, ip_pool_id: f.ip_pool_id || usable[0].id }));
+    }).catch(() => setIpPools([]));
   }, [currentTenant]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentTenant || !file) return;
+    if (!currentTenant || !file || !form.project_id || !form.ip_pool_id) return;
 
     setLoading(true);
     setStep('upload');
@@ -59,7 +72,8 @@ export function VMImportPage() {
         ram_mb: form.ram_mb,
         disk_size_gb: form.disk_size_gb,
         storage_pool_id: form.storage_pool_id || undefined,
-        bridge: form.bridge,
+        project_id: form.project_id,
+        ip_pool_id: form.ip_pool_id,
       });
       setVmId(result.vm_id);
 
@@ -222,6 +236,38 @@ export function VMImportPage() {
             </div>
           </div>
 
+          <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Project *</label>
+            <select
+              required
+              value={form.project_id}
+              onChange={(e) => setForm({ ...form, project_id: e.target.value })}
+              className="input w-full"
+            >
+              <option value="">Select project...</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Network *</label>
+            <select
+              required
+              value={form.ip_pool_id}
+              onChange={(e) => setForm({ ...form, ip_pool_id: e.target.value })}
+              className="input w-full"
+            >
+              <option value="">Select network...</option>
+              {ipPools.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.pool_type}) – {p.available_ips} free
+                </option>
+              ))}
+            </select>
+          </div>
+
           {storagePools.length > 0 && (
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Storage Pool</label>
@@ -250,7 +296,7 @@ export function VMImportPage() {
           <div className="flex gap-3 pt-2">
             <button
               type="submit"
-              disabled={!form.name || !file}
+              disabled={!form.name || !file || !form.project_id || !form.ip_pool_id}
               className="btn btn-primary flex items-center gap-2"
             >
               <ArrowUpTrayIcon className="h-4 w-4" />
