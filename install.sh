@@ -222,6 +222,15 @@ run_update() {
     info "Rebuilding and restarting containers..."
     docker compose build --progress=plain 2>&1 | tee -a "$LOG_FILE" || warn "docker compose build had warnings"
     docker compose up -d 2>&1 | tee -a "$LOG_FILE"
+    docker compose exec -T nginx nginx -s reload 2>&1 | tee -a "$LOG_FILE" || warn "nginx reload skipped"
+
+    info "Locking Host Agent port 8443 to localhost + Docker bridges..."
+    if [[ -x "${INSTALL_DIR}/scripts/lock-agent-port.sh" ]]; then
+        bash "${INSTALL_DIR}/scripts/lock-agent-port.sh" 2>&1 | tee -a "$LOG_FILE" || warn "lock-agent-port.sh failed"
+        systemctl enable qemu-interface-agent-firewall >/dev/null 2>&1 || true
+    else
+        warn "scripts/lock-agent-port.sh missing – apply 8443 lockdown manually"
+    fi
 
     info "Restarting host agent (VM autostart, firewall, port-forwards)..."
     systemctl daemon-reload 2>/dev/null || true
